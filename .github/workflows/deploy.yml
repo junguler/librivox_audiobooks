@@ -16,32 +16,295 @@ concurrency:
 
 jobs:
   build-and-deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
+
+      - name: Install validation tools
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/viewer-tools" --no-save \
+            --package-lock=false --ignore-scripts --no-audit --no-fund \
+            html-minifier-terser@7.2.0 parse5@7.2.1 postcss@8.5.6 \
+            terser@5.31.6 clean-css@5.3.3
+
+      - name: Validate and minify HTML files
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const vm = require("node:vm");
+          const { spawnSync } = require("node:child_process");
+
+          const tool = name => require(path.join(process.env.RUNNER_TEMP, "viewer-tools", "node_modules", name));
+          const { minify } = tool("html-minifier-terser");
+          const parse5 = tool("parse5");
+          const postcss = tool("postcss");
+
+          function files(dir) {
+            const out = [];
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              if ([".git", "node_modules"].includes(e.name)) continue;
+              const p = path.join(dir, e.name);
+              if (e.isDirectory()) out.push(...files(p));
+              else if (e.isFile() && /\.html?$/i.test(e.name)) out.push(p);
+            }
+            return out.sort();
+          }
+
+          function validate(html, file) {
+            const errors = [];
+            const tolerated = [];
+            const inputStreamWarnings = new Set([
+              "control-character-in-input-stream",
+              "noncharacter-in-input-stream"
+            ]);
+            const doc = parse5.parse(html, {
+              sourceCodeLocationInfo: true,
+              onParseError: e => {
+                if (inputStreamWarnings.has(e.code)) tolerated.push(e);
+                else errors.push(e);
+              }
+            });
+
+            if (tolerated.length) {
+              const counts = Object.create(null);
+              for (const e of tolerated) counts[e.code] = (counts[e.code] || 0) + 1;
+              const summary = Object.entries(counts).map(([code, count]) => `${count} ${code}`).join(", ");
+              const e = tolerated[0];
+              console.warn(`${file}: ${summary}; first at ${e.startLine}:${e.startCol}`);
+            }
+            if (errors.length) throw Error(`${file}: HTML parse error: ${errors[0].code} at ${errors[0].startLine}:${errors[0].startCol}`);
+
+            if (!doc.childNodes.some(n => n.nodeName === "#documentType" && n.name === "html"))
+              throw Error(`${file}: missing HTML doctype`);
+
+            const root = doc.childNodes.find(n => n.tagName === "html");
+            for (const [name, node] of [
+              ["html", root],
+              ["head", root?.childNodes.find(n => n.tagName === "head")],
+              ["body", root?.childNodes.find(n => n.tagName === "body")]
+            ]) {
+              if (!node?.sourceCodeLocation?.startTag || !node.sourceCodeLocation.endTag)
+                throw Error(`${file}: missing explicit ${name} start or end tag`);
+            }
+
+            let scripts = 0, styles = 0;
+            function walk(node) {
+              const attrs = Object.fromEntries((node.attrs || []).map(a => [a.name, a.value]));
+              const content = (node.childNodes || []).map(n => n.value || "").join("");
+              const loc = node.sourceCodeLocation?.startLine || 1;
+              const label = `${file}:${loc}`;
+
+              if (node.tagName === "style") {
+                postcss.parse(content, { from: label });
+                styles++;
+              }
+
+              if (node.tagName === "script" && !("src" in attrs) && content.trim()) {
+                const type = (attrs.type || "").trim().toLowerCase().split(";")[0];
+                if (!type || type === "module" || attrs.id === "hlsSrc" ||
+                    /^(text|application)\/(javascript|ecmascript)$/.test(type)) {
+                  if (type === "module") {
+                    const r = spawnSync(process.execPath, ["--check", "--input-type=module"], { input: content, encoding: "utf8" });
+                    if (r.status !== 0) throw Error(`${label}: module syntax error: ${r.stderr || r.error}`);
+                  } else {
+                    new vm.Script(content, { filename: label });
+                  }
+                  scripts++;
+                }
+              }
+
+              for (const child of node.childNodes || []) walk(child);
+              if (node.content) walk(node.content);
+            }
+
+            walk(doc);
+            return { scripts, styles };
+          }
+
+          (async () => {
+            const pages = files(".");
+            if (!pages.length) throw Error("No HTML files found");
+            let before = 0, after = 0;
+
+            for (const file of pages) {
+              const original = fs.readFileSync(file, "utf8");
+              validate(original, file);
+
+              const result = await minify(original, {
+                collapseWhitespace: true,
+                conservativeCollapse: true,
+                removeOptionalTags: false,
+                removeComments: true,
+                normalizeAttributeValues: false,
+                minifyCSS: true,
+                minifyJS: {
+                  compress: true,
+                  mangle: false,
+                  keep_fnames: true,
+                  keep_classnames: true,
+                  format: { comments: false }
+                }
+              });
+
+              if (!result || !result.trim()) throw Error(`${file}: empty minification output`);
+              const { scripts, styles } = validate(result, file);
+              const tmp = `${file}.min`;
+              fs.writeFileSync(tmp, result);
+              fs.renameSync(tmp, file);
+
+              const a = Buffer.byteLength(original), b = Buffer.byteLength(result);
+              before += a;
+              after += b;
+              console.log(`${file}: ${a} -> ${b} bytes; ${scripts} scripts, ${styles} styles validated`);
+            }
+
+            console.log(`HTML total: ${pages.length} files, ${before} -> ${after} bytes`);
+          })().catch(e => { console.error(e); process.exitCode = 1; });
+          NODE
+
+      - name: Validate and minify standalone JavaScript and CSS
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { spawnSync } = require("node:child_process");
+
+          const tool = name => require(path.join(process.env.RUNNER_TEMP, "viewer-tools", "node_modules", name));
+          const postcss = tool("postcss");
+          const { minify } = tool("terser");
+          const CleanCSS = tool("clean-css");
+
+          function files(dir) {
+            const out = [];
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              if ([".git", "node_modules"].includes(e.name)) continue;
+              const p = path.join(dir, e.name);
+              if (e.isDirectory()) out.push(...files(p));
+              else if (e.isFile() && /\.(js|mjs|cjs|css)$/i.test(e.name)) out.push(p);
+            }
+            return out.sort();
+          }
+
+          // Build and maintenance scripts are validated but never rewritten; the rest are site assets.
+          const keepAsIs = file => file.startsWith(".github" + path.sep) ||
+            ["generate_index.js", "set-default-theme.js"].includes(file);
+
+          function checkJs(code, file, isModule) {
+            const r = spawnSync(process.execPath, ["--check", `--input-type=${isModule ? "module" : "commonjs"}`],
+              { input: code, encoding: "utf8" });
+            if (r.status !== 0) throw Error(`${file}: JavaScript syntax error: ${r.stderr || r.error}`);
+          }
+
+          (async () => {
+            let count = 0, before = 0, after = 0;
+            for (const file of files(".")) {
+              const source = fs.readFileSync(file, "utf8");
+              const isCss = /\.css$/i.test(file);
+              const isModule = /\.mjs$/i.test(file) ||
+                (!/\.cjs$/i.test(file) && /^\s*(import\s|import\{|export\s|export\{)/m.test(source));
+              if (isCss) postcss.parse(source, { from: file });
+              else checkJs(source, file, isModule);
+
+              // Already-minified files are also left as they are.
+              if (keepAsIs(file) || /\.min\.(js|css)$/i.test(file) || !source.trim()) continue;
+
+              let result;
+              if (isCss) {
+                const out = new CleanCSS({ level: 1, rebase: false, inline: false }).minify(source);
+                if (out.errors.length) throw Error(`${file}: CSS minify error: ${out.errors[0]}`);
+                result = out.styles;
+                postcss.parse(result, { from: file });
+              } else {
+                result = (await minify(source, {
+                  module: isModule,
+                  compress: true,
+                  mangle: false,
+                  keep_fnames: true,
+                  keep_classnames: true,
+                  format: { comments: false }
+                })).code;
+                checkJs(result, file, isModule);
+              }
+
+              fs.writeFileSync(file, result);
+              count++;
+              before += Buffer.byteLength(source);
+              after += Buffer.byteLength(result);
+            }
+            console.log(`JS/CSS total: ${count} files, ${before} -> ${after} bytes`);
+          })().catch(e => { console.error(e); process.exitCode = 1; });
+          NODE
 
       - name: Generate file index
-        run: node generate_index.js
+        run: node generate_index.js --apply-layout
+
+      - name: Check file index
+        run: |
+          node -e '
+          const fs = require("fs");
+          const i = JSON.parse(fs.readFileSync("file_index.json", "utf8"));
+          const l = JSON.parse(fs.readFileSync("file_index_lean.json", "utf8"));
+          if (!i.stats || i.stats.files < 1) { console.error("file_index.json has no files"); process.exit(1); }
+          if (!l.stats || l.stats.files !== i.stats.files || l.stats.dirs !== i.stats.dirs) { console.error("file_index_lean.json does not match file_index.json"); process.exit(1); }
+          console.log("file indexes OK:", i.stats.files, "files,", i.stats.dirs, "folders");
+          '
+
+      - name: Leave large files out of the site
+        run: |
+          node -e '
+          const fs = require("fs");
+          const idx = JSON.parse(fs.readFileSync("file_index.json", "utf8"));
+          let n = 0, bytes = 0;
+          (function walk(items, prefix) {
+            for (const it of items) {
+              const p = prefix ? prefix + "/" + it.name : it.name;
+              if (it.type === "directory") walk(it.children, p);
+              else if (it.external) { fs.rmSync(p); n++; bytes += it.size; }
+            }
+          })(idx.root, "");
+          console.log("Left out " + n + " files (" + (bytes / 1048576).toFixed(1) + " MB) from the site");
+          '
+
+      - name: Report upload size
+        run: |
+          echo "Files to upload (excluding .git and .github):"
+          find . -type f -not -path "./.git/*" -not -path "./.github/*" | wc -l
+          echo "Total size (actual bytes, not disk blocks):"
+          du -sh --apparent-size --exclude=.git --exclude=.github . || true
+          echo "Ten largest files:"
+          find . -type f -not -path "./.git/*" -not -path "./.github/*" -printf '%s %p\n' \
+            | sort -nr \
+            | awk 'NR <= 10 { printf "%8.1f MB %s\n", $1/1048576, $2 }'
+          bytes=$(find . -type f -not -path "./.git/*" -not -path "./.github/*" -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+          if [ "$bytes" -gt 1073741824 ]; then
+            echo "::warning title=Site is over GitHub Pages' 1 GB limit::The upload is $((bytes / 1048576)) MB"
+          fi
 
       - name: Setup Pages
-        uses: actions/configure-pages@v4
+        uses: actions/configure-pages@v6
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        timeout-minutes: 8
+        uses: actions/upload-pages-artifact@v5
         with:
           path: "."
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
